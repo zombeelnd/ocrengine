@@ -1,0 +1,307 @@
+# Directory Structure
+# ocr_engine/
+# ├── app.py
+# ├── requirements.txt
+# ├── templates/
+# │   ├── index.html
+# │   ├── admin.html
+# ├── static/
+# │   ├── css/
+# │   │   ├── styles.css
+# │   ├── js/
+# │   │   ├── script.js
+# ├── ocr/
+# │   ├── processor.py
+# │   ├── config.json
+# ├── data/
+# │   ├── uploads/
+# │   ├── output/
+
+# app.py
+from flask import Flask, request, jsonify, render_template, send_file
+import os
+import secrets
+from ocr.processor import process_document
+from datetime import datetime
+import json
+
+app = Flask(__name__)
+
+# Configuration
+UPLOAD_FOLDER = 'data/uploads'
+OUTPUT_FOLDER = 'data/output'
+ALLOWED_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg'}
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.config['OUTPUT_FOLDER'] = OUTPUT_FOLDER
+
+# Simulated API key storage
+api_keys = {'admin': {'key': secrets.token_hex(16), 'usage': 0}}
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/admin')
+def admin():
+    return render_template('admin.html', api_keys=api_keys)
+
+@app.route('/api/upload', methods=['POST'])
+def upload_file():
+    api_key = request.headers.get('API-Key')
+    if not api_key or api_key not in [k['key'] for k in api_keys.values()]:
+        return jsonify({'error': 'Invalid or missing API key'}), 401
+
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file part'}), 400
+    file = request.files['file']
+    doc_type = request.form.get('doc_type', 'unknown')
+
+    if file and allowed_file(file.filename):
+        filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{file.filename}"
+        file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        file.save(file_path)
+
+        # Process document
+        result = process_document(file_path, doc_type)
+        
+        # Update usage
+        for user in api_keys.values():
+            if user['key'] == api_key:
+                user['usage'] += 1
+
+        # Save output
+        output_path = os.path.join(app.config['OUTPUT_FOLDER'], f"{filename}.json")
+        with open(output_path, 'w') as f:
+            json.dump(result, f)
+
+        return jsonify(result)
+    return jsonify({'error': 'Invalid file type'}), 400
+
+@app.route('/api/export/<format>')
+def export_data(format):
+    api_key = request.headers.get('API-Key')
+    if not api_key or api_key not in [k['key'] for k in api_keys.values()]:
+        return jsonify({'error': 'Invalid or missing API key'}), 401
+
+    if format not in ['json', 'csv']:
+        return jsonify({'error': 'Invalid format'}), 400
+
+    # Aggregate results from output folder
+    results = []
+    for file in os.listdir(app.config['OUTPUT_FOLDER']):
+        if file.endswith('.json'):
+            with open(os.path.join(app.config['OUTPUT_FOLDER'], file)) as f:
+                results.append(json.load(f))
+
+    if format == 'csv':
+        import csv
+        from io import StringIO
+        output = StringIO()
+        writer = csv.DictWriter(output, fieldnames=['doc_type', 'extracted_text', 'fields'])
+        writer.writeheader()
+        for result in results:
+            writer.writerow(result)
+        return send_file(
+            StringIO(output.getvalue()),
+            mimetype='text/csv',
+            as_attachment=True,
+            download_name='ocr_export.csv'
+        )
+    return jsonify(results)
+
+# requirements.txt
+Flask==2.3.2
+transformers==4.35.0
+pytesseract==0.3.10
+pdf2image==1.16.3
+torch==2.0.1
+pillow==10.0.0
+
+# templates/index.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OCR Engine</title>
+    <link href="https://cdn.tailwindcss.com" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body class="bg-gray-100 font-sans">
+    <div class="container mx-auto p-4 max-w-4xl">
+        <h1 class="text-3xl font-bold text-center mb-6">Banking OCR Engine</h1>
+        <div class="card bg-white shadow-md p-6 mb-6">
+            <h2 class="text-xl font-semibold mb-4">Upload Document</h2>
+            <form id="uploadForm" enctype="multipart/form-data">
+                <div class="flex flex-col space-y-4">
+                    <input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" class="input input-bordered">
+                    <select name="doc_type" class="select select-bordered">
+                        <option value="aadhaar">Aadhaar</option>
+                        <option value="pan">PAN</option>
+                        <option value="bank_statement">Bank Statement</option>
+                    </select>
+                    <input type="text" name="api_key" placeholder="API Key" class="input input-bordered">
+                    <button type="submit" class="btn btn-primary">Upload & Process</button>
+                </div>
+            </form>
+            <div id="result" class="mt-4"></div>
+        </div>
+        <div class="card bg-white shadow-md p-6">
+            <h2 class="text-xl font-semibold mb-4">Export Data</h2>
+            <div class="flex space-x-4">
+                <input type="text" id="exportApiKey" placeholder="API Key" class="input input-bordered">
+                <button onclick="exportData('json')" class="btn btn-primary">Export JSON</button>
+                <button onclick="exportData('csv')" class="btn btn-primary">Export CSV</button>
+            </div>
+        </div>
+    </div>
+    <script src="{{ url_for('static', filename='js/script.js') }}"></script>
+</body>
+</html>
+
+# templates/admin.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin Panel</title>
+    <link href="https://cdn.tailwindcss.com" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body class="bg-gray-100 font-sans">
+    <div class="container mx-auto p-4 max-w-4xl">
+        <h1 class="text-3xl font-bold text-center mb-6">Admin Panel</h1>
+        <div class="card bg-white shadow-md p-6">
+            <h2 class="text-xl font-semibold mb-4">API Key Management</h2>
+            <table class="table w-full">
+                <thead>
+                    <tr>
+                        <th>User</th>
+                        <th>API Key</th>
+                        <th>Usage Count</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for user, data in api_keys.items() %}
+                    <tr>
+                        <td>{{ user }}</td>
+                        <td>{{ data.key }}</td>
+                        <td>{{ data.usage }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</body>
+</html>
+
+# static/css/styles.css
+.btn {
+    @apply px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700;
+}
+.input {
+    @apply border border-gray-300 rounded p-2 w-full;
+}
+.select {
+    @apply border border-gray-300 rounded p-2 w-full;
+}
+.card {
+    @apply rounded-lg;
+}
+.table {
+    @apply w-full border-collapse;
+}
+.table th, .table td {
+    @apply border border-gray-300 p-2 text-left;
+}
+
+# static/js/script.js
+document.getElementById('uploadForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const formData = new FormData(e.target);
+    const apiKey = formData.get('api_key');
+    const response = await fetch('/api/upload', {
+        method: 'POST',
+        headers: { 'API-Key': apiKey },
+        body: formData
+    });
+    const result = await response.json();
+    document.getElementById('result').innerHTML = `<pre>${JSON.stringify(result, null, 2)}</pre>`;
+});
+
+async function exportData(format) {
+    const apiKey = document.getElementById('exportApiKey').value;
+    const response = await fetch(`/api/export/${format}`, {
+        headers: { 'API-Key': apiKey }
+    });
+    if (format === 'csv') {
+        const blob = await response.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'ocr_export.csv';
+        a.click();
+    } else {
+        const result = await response.json();
+        document.getElementById('result').innerHTML = `<pre>${JSON.stringify(result, null, 2)}</pre>`;
+    }
+}
+
+# ocr/processor.py
+from transformers import TrOCRProcessor, VisionEncoderDecoderModel, LayoutLMv3Processor, LayoutLMv3ForTokenClassification
+from PIL import Image
+import pytesseract
+import pdf2image
+import torch
+import json
+
+def process_document(file_path, doc_type):
+    # Convert PDF to images if necessary
+    images = pdf2image.convert_from_path(file_path) if file_path.endswith('.pdf') else [Image.open(file_path).convert('RGB')]
+    
+    # Initialize models
+    trocr_processor = TrOCRProcessor.from_pretrained('microsoft/trocr-base-printed')
+    trocr_model = VisionEncoderDecoderModel.from_pretrained('microsoft/trocr-base-printed')
+    layoutlm_processor = LayoutLMv3Processor.from_pretrained('microsoft/layoutlmv3-base')
+    layoutlm_model = LayoutLMv3ForTokenClassification.from_pretrained('microsoft/layoutlmv3-base')
+    
+    results = {'doc_type': doc_type, 'extracted_text': '', 'fields': {}}
+    
+    for image in images:
+        # TrOCR for text extraction
+        pixel_values = trocr_processor(images=image, return_tensors="pt").pixel_values
+        generated_ids = trocr_model.generate(pixel_values)
+        text = trocr_processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
+        results['extracted_text'] += text + '\n'
+        
+        # LayoutLMv3 for field extraction
+        encoding = layoutlm_processor(image, return_tensors="pt")
+        outputs = layoutlm_model(**encoding)
+        predictions = torch.softmax(outputs.logits, dim=-1).argmax(-1)
+        
+        # Simulated field extraction (customize based on doc_type)
+        fields = {
+            'aadhaar': ['number', 'name', 'dob', 'gender', 'address'],
+            'pan': ['number', 'name', 'dob', 'father_name'],
+            'bank_statement': ['account_number', 'name', 'date', 'amount']
+        }.get(doc_type, [])
+        for field in fields:
+            results['fields'][field] = 'extracted_value'  # Placeholder: Implement actual field extraction logic
+    
+    # Multilingual support with pytesseract
+    text_hindi = pytesseract.image_to_string(image, lang='hin+eng')
+    results['extracted_text'] += '\nHindi: ' + text_hindi
+    
+    return results
+
+# ocr/config.json
+{
+    "supported_doc_types": ["aadhaar", "pan", "bank_statement"],
+    "languages": ["eng", "hin"],
+    "output_formats": ["json", "csv"]
+}
